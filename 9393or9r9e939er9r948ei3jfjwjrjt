@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""
+Модерационный бот Telegram.
+Автоматически устанавливает зависимости, если они отсутствуют.
+"""
+
+import sys
+import subprocess
+import importlib
+
+# =========================
+# АВТОУСТАНОВКА БИБЛИОТЕК
+# =========================
+REQUIRED_PACKAGES = {
+    "aiogram": "aiogram==3.13.0",
+    "redis": "redis==5.2.0",
+    "sqlalchemy": "SQLAlchemy==2.0.35",
+    "aiosqlite": "aiosqlite==0.20.0",
+    "pydantic": "pydantic==2.9.2",
+}
+
+def install_package(package_spec: str):
+    subprocess.check_call([sys.executable, "-m", "pip", "install", package_spec])
+
+for module_name, pip_spec in REQUIRED_PACKAGES.items():
+    try:
+        importlib.import_module(module_name)
+    except ImportError:
+        print(f"Устанавливаю {pip_spec}...")
+        install_package(pip_spec)
+
+import asyncio
+import logging
+import os
+import re
+import warnings
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import IntEnum, Enum
+from typing import Optional
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import (
+    Message,
+    ChatMemberUpdated,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    CallbackQuery,
+    ChatPermissions,
+)
+from aiogram.enums import ChatMemberStatus, ParseMode, ChatType
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.client.default import DefaultBotProperties
+
+from sqlalchemy import (
+    String,
+    BigInteger,
+    Integer,
+    Text,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    select,
+    func,
+    update,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.ext.asyncio import (
+    create_async_engine,
+    async_sessionmaker,
+    AsyncSession,
+)
+
+# Игнорируем предупреждения
+warnings.filterwarnings('ignore', category=RuntimeWarning)
+
+try:
+    import redis.asyncio as redis
+    from aiogram.fsm.storage.redis import RedisStorage
+    REDIS_AVAILABLE = True
+except ImportError:
+    REDIS_AVAILABLE = False
+    redis = None
+    RedisStorage = None
+    print("Redis не установлен - используются заглушки")
+
+# =========================
+# CONFIG
+# =========================
+
+@dataclass
+class Settings:
+    bot_token: str = os.getenv("BOT_TOKEN", "8924779253:AAHglZZxaDJ7CtY2F-Fs_N0u7NpeSriU2O4")
+    database_url: str = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./bot.db")
+    redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    creator_id: int = int(os.getenv("CREATOR_ID", "0"))
+    default_group_rules: str = os.getenv("DEFAULT_GROUP_RULES", "1. Не спамить.\n2. Не флудить.\n3. Уважать участников.")
+    max_warns: int = int(os.getenv("MAX_WARNS", "3"))
+
+settings = Settings()
+logging.basicConfig(level=logging.WARNING)  # Уменьшаем уровень логирования
+logger = logging.getLogger("moderation-bot")
+
+# =========================
+# DATABASE
+# =========================
+
+class Base(DeclarativeBase):
+    pass
+
+class RoleLevel(IntEnum):
+    MEMBER = 1
+    ACTIVIST = 2
+    ASSISTANT = 3
+    MODERATOR = 4
+    ADMIN = 5
+    CURATOR = 6
+    CREATOR = 7
+
+class PunishmentType(str, Enum):
+    WARN = "WARN"
+    MUTE = "MUTE"
+    BAN = "BAN"
+    KICK = "KICK"
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    username: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    full_name: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    role: Mapped[int] = mapped_column(Integer, default=int(RoleLevel.MEMBER))
+    date_joined: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    warns: Mapped[int] = mapped_column(Integer, default=0)
+    reputation: Mapped[int] = mapped_column(Integer, default=0)
+    activity_points: Mapped[int] = mapped_column(Integer, default=0)
+    last_message_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class Punishment(Base):
+    __tablename__ = "punishments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.user_id"), index=True)
+    moderator_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    type: Mapped[str] = mapped_column(String(16), index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    duration_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    active_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class GroupSettings(Base):
+    __tablename__ = "group_settings"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    logs_chat_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    welcome_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    goodbye_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    automod_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    anti_spam_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    anti_links_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    anti_badwords_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    anti_caps_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    warn_limit: Mapped[int] = mapped_column(Integer, default=3)
+    warn_action: Mapped[str] = mapped_column(String(16), default="MUTE")
+    rules_text: Mapped[str] = mapped_column(Text, default=settings.default_group_rules)
+
+class AdminAction(Base):
+    __tablename__ = "admin_actions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    moderator_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    target_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    duration_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    moderator_role: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+class ActiveMute(Base):
+    __tablename__ = "active_mutes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    moderator_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class GroupStats(Base):
+    __tablename__ = "group_stats"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    total_messages: Mapped[int] = mapped_column(Integer, default=0)
+    total_punishments: Mapped[int] = mapped_column(Integer, default=0)
+    joined_users: Mapped[int] = mapped_column(Integer, default=0)
+    left_users: Mapped[int] = mapped_column(Integer, default=0)
+
+engine = create_async_engine(settings.database_url, echo=False)
+SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+
+if REDIS_AVAILABLE:
+    try:
+        redis_client = redis.from_url(settings.redis_url, decode_responses=True)
+        loop = asyncio.get_event_loop()
+        loop.run_until_complete(redis_client.ping())
+        logger.info("Redis подключен")
+    except Exception as e:
+        logger.warning(f"Redis недоступен: {e}")
+        REDIS_AVAILABLE = False
+        redis_client = None
+else:
+    redis_client = None
+
+# =========================
+# UTILS
+# =========================
+
+ROLE_NAMES = {
+    RoleLevel.MEMBER: "Участник",
+    RoleLevel.ACTIVIST: "Активист",
+    RoleLevel.ASSISTANT: "Помощник",
+    RoleLevel.MODERATOR: "Модератор",
+    RoleLevel.ADMIN: "Администратор",
+    RoleLevel.CURATOR: "Куратор",
+    RoleLevel.CREATOR: "Создатель",
+}
+
+ROLE_EMOJI = {
+    RoleLevel.CREATOR: "👑",
+    RoleLevel.CURATOR: "⭐",
+    RoleLevel.ADMIN: "🔴",
+    RoleLevel.MODERATOR: "🟠",
+    RoleLevel.ASSISTANT: "🟢",
+    RoleLevel.ACTIVIST: "🔷",
+    RoleLevel.MEMBER: "⚪",
+}
+
+DURATION_RE = re.compile(r"(?P<num>\d+)(?P<unit>[smhdw])")
+URL_RE = re.compile(r"(https?://|t\.me/|www\.)", re.IGNORECASE)
+BADWORDS = {"мат", "ругательство"}
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+def parse_duration(text):
+    text = text.strip().lower()
+    if not text:
+        return None, None
+    if text in {"permanent", "perm", "навсегда"}:
+        return None, "permanent"
+    m = DURATION_RE.fullmatch(text)
+    if not m:
+        return None, None
+    num = int(m.group("num"))
+    unit = m.group("unit")
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+    return num * mult, None
+
+def format_duration(seconds):
+    if seconds is None:
+        return "навсегда"
+    if seconds % 604800 == 0:
+        return f"{seconds // 604800} нед"
+    if seconds % 86400 == 0:
+        return f"{seconds // 86400} д"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} ч"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} мин"
+    return f"{seconds} сек"
+
+def mention(user_id, username=None, full_name=None):
+    if username:
+        return f"@{username}"
+    name = full_name or str(user_id)
+    return f'<a href="tg://user?id={user_id}">{name}</a>'
+
+def role_level(value):
+    return RoleLevel(value or 1)
+
+def can_manage(actor, target):
+    return actor > target
+
+async def get_group_settings(session, chat_id):
+    obj = await session.get(GroupSettings, chat_id)
+    if not obj:
+        obj = GroupSettings(chat_id=chat_id)
+        session.add(obj)
+        await session.commit()
+    return obj
+
+async def get_or_create_user(session, chat_id, tg_user):
+    stmt = select(User).where(User.chat_id == chat_id, User.user_id == tg_user.id)
+    res = await session.execute(stmt)
+    user = res.scalar_one_or_none()
+    if not user:
+        user = User(
+            chat_id=chat_id,
+            user_id=tg_user.id,
+            username=tg_user.username,
+            full_name=tg_user.full_name,
+            role=int(RoleLevel.MEMBER),
+            date_joined=now_utc(),
+        )
+        session.add(user)
+        await session.commit()
+    else:
+        user.username = tg_user.username
+        user.full_name = tg_user.full_name
+        await session.commit()
+    return user
+
+async def get_user_by_tg_id(session, chat_id, tg_id):
+    res = await session.execute(select(User).where(User.chat_id == chat_id, User.user_id == tg_id))
+    return res.scalar_one_or_none()
+
+async def find_user_by_identifier(session, chat_id, identifier):
+    if identifier.isdigit():
+        user = await get_user_by_tg_id(session, chat_id, int(identifier))
+        if user:
+            return user
+    username = identifier.lstrip('@')
+    res = await session.execute(select(User).where(User.chat_id == chat_id, User.username == username))
+    return res.scalar_one_or_none()
+
+async def log_admin_action(session, chat_id, moderator_id, target_id, action, reason="", duration_seconds=None, moderator_role=1):
+    session.add(AdminAction(
+        chat_id=chat_id, moderator_id=moderator_id, target_id=target_id,
+        action=action, reason=reason, duration_seconds=duration_seconds,
+        moderator_role=moderator_role,
+    ))
+    await session.commit()
+
+async def add_punishment(session, chat_id, user_id, moderator_id, ptype, reason, duration_seconds):
+    active_until = now_utc() + timedelta(seconds=duration_seconds) if duration_seconds else None
+    session.add(Punishment(
+        chat_id=chat_id, user_id=user_id, moderator_id=moderator_id,
+        type=ptype.value, reason=reason, duration_seconds=duration_seconds,
+        active_until=active_until, active=True,
+    ))
+    stats = await session.get(GroupStats, chat_id)
+    if not stats:
+        stats = GroupStats(chat_id=chat_id)
+        session.add(stats)
+    stats.total_punishments += 1
+    await session.commit()
+
+async def ensure_stats(session, chat_id):
+    stats = await session.get(GroupStats, chat_id)
+    if not stats:
+        stats = GroupStats(chat_id=chat_id)
+        session.add(stats)
+        await session.commit()
+    return stats
+
+# =========================
+# KEYBOARDS
+# =========================
+
+def admin_menu_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👮 Администрация", callback_data="admin_list")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="admin_settings")],
+        [InlineKeyboardButton(text="📋 Помощь", callback_data="admin_help")],
+    ])
+
+def moderation_keyboard(user_id, chat_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🔇 Мут", callback_data=f"mute_{user_id}_{chat_id}"),
+            InlineKeyboardButton(text="🔊 Размут", callback_data=f"unmute_{user_id}_{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="⚠️ Варн", callback_data=f"warn_{user_id}_{chat_id}"),
+            InlineKeyboardButton(text="🔨 Бан", callback_data=f"ban_{user_id}_{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🔓 Разбан", callback_data=f"unban_{user_id}_{chat_id}"),
+            InlineKeyboardButton(text="👢 Кик", callback_data=f"kick_{user_id}_{chat_id}"),
+        ],
+    ])
+
+# =========================
+# SERVICES
+# =========================
+
+async def get_sender_role(session, chat_id, user_id):
+    res = await session.execute(select(User).where(User.chat_id == chat_id, User.user_id == user_id))
+    user = res.scalar_one_or_none()
+    if user:
+        return role_level(user.role)
+    if user_id == settings.creator_id:
+        return RoleLevel.CREATOR
+    return RoleLevel.MEMBER
+
+async def check_real_admin(bot, chat_id, user_id):
+    try:
+        cm = await bot.get_chat_member(chat_id, user_id)
+        return cm.status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}
+    except Exception:
+        return False
+
+async def punish_user(bot, session, chat_id, target_id, moderator_id, moderator_username, moderator_fullname, action, duration_seconds, reason):
+    try:
+        if action == PunishmentType.WARN:
+            target = await get_user_by_tg_id(session, chat_id, target_id)
+            if not target:
+                target = User(chat_id=chat_id, user_id=target_id, role=int(RoleLevel.MEMBER), date_joined=now_utc())
+                session.add(target)
+                await session.commit()
+            target.warns += 1
+            await add_punishment(session, chat_id, target_id, moderator_id, action, reason, None)
+            await session.commit()
+            await log_admin_action(session, chat_id, moderator_id, target_id, action.value, reason, None, 1)
+            return f"⚠️ Пользователь {mention(target_id, None, str(target_id))} получил предупреждение ({target.warns}/{settings.max_warns})\nПричина: {reason or 'не указана'}"
+        
+        elif action == PunishmentType.MUTE:
+            if duration_seconds is None:
+                duration_seconds = 365 * 24 * 3600
+            until_date = now_utc() + timedelta(seconds=duration_seconds)
+            await bot.restrict_chat_member(chat_id, target_id, ChatPermissions(can_send_messages=False), until_date=until_date)
+            session.add(ActiveMute(chat_id=chat_id, user_id=target_id, expires_at=until_date, reason=reason, moderator_id=moderator_id, active=True))
+            await add_punishment(session, chat_id, target_id, moderator_id, action, reason, duration_seconds)
+            await session.commit()
+            await log_admin_action(session, chat_id, moderator_id, target_id, action.value, reason, duration_seconds, 1)
+            return f"🔇 Пользователь {mention(target_id, None, str(target_id))} замучен на {format_duration(duration_seconds)}\nПричина: {reason or 'не указана'}"
+        
+        elif action == PunishmentType.BAN:
+            until_date = now_utc() + timedelta(seconds=duration_seconds) if duration_seconds else None
+            await bot.ban_chat_member(chat_id, target_id, until_date=until_date)
+            await add_punishment(session, chat_id, target_id, moderator_id, action, reason, duration_seconds)
+            await session.commit()
+            await log_admin_action(session, chat_id, moderator_id, target_id, action.value, reason, duration_seconds, 1)
+            return f"🔨 Пользователь {mention(target_id, None, str(target_id))} забанен на {format_duration(duration_seconds)}\nПричина: {reason or 'не указана'}"
+        
+        elif action == PunishmentType.KICK:
+            await bot.ban_chat_member(chat_id, target_id)
+            await bot.unban_chat_member(chat_id, target_id)
+            await add_punishment(session, chat_id, target_id, moderator_id, action, reason, None)
+            await session.commit()
+            await log_admin_action(session, chat_id, moderator_id, target_id, action.value, reason, None, 1)
+            return f"👢 Пользователь {mention(target_id, None, str(target_id))} кикнут\nПричина: {reason or 'не указана'}"
+    
+    except TelegramForbiddenError:
+        return "❌ У бота недостаточно прав"
+    except TelegramBadRequest as e:
+        return f"❌ Ошибка Telegram: {e}"
+    except Exception as e:
+        return f"❌ Неизвестная ошибка: {e}"
+
+async def unmute_user(bot, session, chat_id, target_id, moderator_id):
+    try:
+        await bot.restrict_chat_member(
+            chat_id, target_id,
+            ChatPermissions(
+                can_send_messages=True, can_send_media=True,
+                can_send_other_messages=True, can_add_web_page_previews=True,
+            )
+        )
+        await session.execute(
+            update(ActiveMute).where(
+                ActiveMute.chat_id == chat_id,
+                ActiveMute.user_id == target_id,
+                ActiveMute.active == True,
+            ).values(active=False)
+        )
+        await session.commit()
+        await log_admin_action(session, chat_id, moderator_id, target_id, "UNMUTE", "", None, 1)
+        return f"🔊 Пользователь {mention(target_id, None, str(target_id))} размучен"
+    except Exception as e:
+        return f"❌ Ошибка при размуте: {e}"
+
+async def unban_user(bot, session, chat_id, target_id, moderator_id):
+    try:
+        await bot.unban_chat_member(chat_id, target_id)
+        await log_admin_action(session, chat_id, moderator_id, target_id, "UNBAN", "", None, 1)
+        return f"🔓 Пользователь {mention(target_id, None, str(target_id))} разбанен"
+    except Exception as e:
+        return f"❌ Ошибка при разбане: {e}"
+
+async def auto_moderate(bot, session, message):
+    chat_id = message.chat.id
+    settings_obj = await get_group_settings(session, chat_id)
+    if not settings_obj.automod_enabled:
+        return
+    if not message.from_user or message.from_user.is_bot:
+        return
+    text = (message.text or "").strip()
+    if not text:
+        return
+    
+    if settings_obj.anti_links_enabled and URL_RE.search(text):
+        await message.delete()
+        await punish_user(bot, session, chat_id, message.from_user.id, bot.id, "AutoMod", "AutoMod", PunishmentType.WARN, None, "Ссылка/реклама")
+        return
+    
+    if settings_obj.anti_caps_enabled and len(text) >= 8:
+        letters = [c for c in text if c.isalpha()]
+        if letters:
+            upper_ratio = sum(1 for c in letters if c.isupper()) / len(letters)
+            if upper_ratio >= 0.8:
+                await message.delete()
+                await punish_user(bot, session, chat_id, message.from_user.id, bot.id, "AutoMod", "AutoMod", PunishmentType.WARN, None, "CAPS LOCK")
+                return
+    
+    if settings_obj.anti_badwords_enabled:
+        low = text.lower()
+        if any(w in low for w in BADWORDS):
+            await message.delete()
+            await punish_user(bot, session, chat_id, message.from_user.id, bot.id, "AutoMod", "AutoMod", PunishmentType.WARN, None, "Запрещённые слова")
+            return
+    
+    if settings_obj.anti_spam_enabled and REDIS_AVAILABLE:
+        key = f"spam:{chat_id}:{message.from_user.id}"
+        prev = await redis_client.get(key)
+        if prev == text:
+            await message.delete()
+            await punish_user(bot, session, chat_id, message.from_user.id, bot.id, "AutoMod", "AutoMod", PunishmentType.WARN, None, "Повтор сообщений")
+            return
+        await redis_client.set(key, text, ex=10)
+
+# =========================
+# BACKGROUND UNMUTE TASK
+# =========================
+
+async def unmute_scheduler(bot):
+    await asyncio.sleep(10)  # Ждем инициализации базы данных
+    while True:
+        try:
+            async with SessionLocal() as session:
+                now = now_utc()
+                stmt = select(ActiveMute).where(
+                    ActiveMute.active == True,
+                    ActiveMute.expires_at != None,
+                    ActiveMute.expires_at <= now
+                )
+                res = await session.execute(stmt)
+                expired_mutes = res.scalars().all()
+                for mute in expired_mutes:
+                    try:
+                        await bot.restrict_chat_member(
+                            mute.chat_id, mute.user_id,
+                            ChatPermissions(
+                                can_send_messages=True, can_send_media=True,
+                                can_send_other_messages=True, can_add_web_page_previews=True,
+                            )
+                        )
+                        mute.active = False
+                        await session.commit()
+                        logger.info(f"Снят мут с {mute.user_id} в {mute.chat_id}")
+                    except Exception as e:
+                        logger.warning(f"Не удалось снять мут с {mute.user_id}: {e}")
+        except Exception as e:
+            logger.error(f"Ошибка в фоновой задаче демут: {e}")
+        await asyncio.sleep(30)
+
+# =========================
+# HANDLERS
+# =========================
+
+async def cmd_start(message, bot):
+    if message.chat.type == ChatType.PRIVATE:
+        await message.answer(
+            "👋 Привет! Я бот-модератор.\n\n"
+            "Я работаю в группах. Добавьте меня в группу и выдайте права администратора.\n\n"
+            "📋 Команды: /help\nℹ️ Поддержка: /support",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="➕ Добавить в группу", url=f"https://t.me/{(await bot.get_me()).username}?startgroup=true")],
+                [InlineKeyboardButton(text="📋 Команды", callback_data="help_cmds")],
+            ])
+        )
+    else:
+        await message.answer("✅ Бот активен.\nИспользуйте /help для списка команд.", reply_markup=admin_menu_keyboard())
+
+async def cmd_help(message):
+    if message.chat.type == ChatType.PRIVATE:
+        await message.answer(
+            "📋 Команды бота (работают в группах):\n\n"
+            "Модерация:\n"
+            "/warn @user или ID - предупреждение\n"
+            "/mute @user или ID [время] - мут\n"
+            "/unmute @user или ID - снять мут\n"
+            "/ban @user или ID [время] - бан\n"
+            "/unban @user или ID - разбан\n"
+            "/kick @user или ID - кик\n\n"
+            "Информация:\n"
+            "/info @user или ID - информация о пользователе\n"
+            "/admins - список администрации\n"
+            "/rules - правила группы\n"
+            "/stats - статистика"
+        )
+    else:
+        await message.answer(
+            "📋 Команды модерации:\n\n"
+            "/warn [@user/ID] [причина] - предупреждение\n"
+            "/mute [@user/ID] [время] [причина] - мут\n"
+            "/unmute [@user/ID] - снять мут\n"
+            "/ban [@user/ID] [время] [причина] - бан\n"
+            "/unban [@user/ID] - разбан\n"
+            "/kick [@user/ID] [причина] - кик\n\n"
+            "Информация:\n"
+            "/info [@user/ID] - информация\n"
+            "/admins - администрация\n"
+            "/rules - правила\n"
+            "/stats - статистика"
+        )
+
+async def cmd_support(message):
+    await message.answer("ℹ️ Поддержка\n\nПо всем вопросам обращайтесь к администратору чата.")
+
+async def cmd_admins(message, session):
+    chat_id = message.chat.id
+    stmt = select(User).where(User.chat_id == chat_id, User.role >= int(RoleLevel.ASSISTANT)).order_by(User.role.desc())
+    res = await session.execute(stmt)
+    admins = list(res.scalars().all())
+    
+    if not admins:
+        await message.answer("👥 Администрация не назначена.")
+        return
+    
+    lines = ["👥 Администрация чата:"]
+    for admin in admins:
+        role = role_level(admin.role)
+        lines.append(f"{ROLE_EMOJI[role]} {mention(admin.user_id, admin.username, admin.full_name)} - {ROLE_NAMES[role]}")
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+async def cmd_rules(message, session):
+    settings_obj = await get_group_settings(session, message.chat.id)
+    await message.answer(f"📜 Правила группы:\n\n{settings_obj.rules_text}")
+
+async def cmd_stats(message, session):
+    stats = await ensure_stats(session, message.chat.id)
+    members = await session.execute(select(func.count(User.id)).where(User.chat_id == message.chat.id))
+    total_members = members.scalar_one()
+    await message.answer(
+        f"📊 Статистика группы:\n"
+        f"👥 Участников в базе: {total_members}\n"
+        f"💬 Сообщений: {stats.total_messages}\n"
+        f"⚠️ Наказаний: {stats.total_punishments}\n"
+        f"✅ Вступлений: {stats.joined_users}\n"
+        f"❌ Выходов: {stats.left_users}"
+    )
+
+async def cmd_info(message, session):
+    target_id = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+    
+    if not target_id:
+        args = message.text.split()
+        if len(args) >= 2:
+            identifier = args[1]
+            user = await find_user_by_identifier(session, message.chat.id, identifier)
+            if user:
+                target_id = user.user_id
+    
+    if not target_id:
+        await message.answer("❌ Используйте: /info @user или /info ID или ответом на сообщение")
+        return
+    
+    user = await get_user_by_tg_id(session, message.chat.id, target_id)
+    if not user:
+        await message.answer("❌ Пользователь не найден в базе.")
+        return
+    
+    history = await session.execute(
+        select(func.count(Punishment.id)).where(Punishment.chat_id == message.chat.id, Punishment.user_id == target_id)
+    )
+    punishment_count = history.scalar_one()
+    
+    await message.answer(
+        f"📋 Информация о пользователе:\n"
+        f"🆔 ID: {user.user_id}\n"
+        f"👤 Имя: {user.full_name or '—'}\n"
+        f"📛 Username: @{user.username or '—'}\n"
+        f"📅 Присоединился: {user.date_joined.strftime('%d.%m.%Y %H:%M')}\n"
+        f"🎖 Роль: {ROLE_NAMES[role_level(user.role)]}\n"
+        f"⚠️ Варны: {user.warns}\n"
+        f"📊 Наказаний всего: {punishment_count}\n"
+        f"⭐ Репутация: {user.reputation}\n"
+        f"💎 Очки активности: {user.activity_points}"
+    )
+
+async def process_punishment_command(message, bot, session, cmd):
+    chat_id = message.chat.id
+    actor_id = message.from_user.id
+    
+    actor_role = await get_sender_role(session, chat_id, actor_id)
+    if actor_role < RoleLevel.ASSISTANT and actor_id != settings.creator_id:
+        await message.reply("❌ У вас недостаточно прав для этого действия.")
+        return
+    
+    if not await check_real_admin(bot, chat_id, actor_id):
+        await message.reply("❌ У вас нет прав администратора в этой группе.")
+        return
+    
+    target_id = None
+    args = message.text.split()
+    
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+        reason_start = 1
+        if len(args) > 1 and (parse_duration(args[1])[0] is not None or parse_duration(args[1])[1] == "permanent"):
+            reason_start = 2
+        reason = " ".join(args[reason_start:]) if len(args) > reason_start else ""
+    else:
+        if len(args) < 2:
+            await message.reply("❌ Укажите пользователя: /команда @user или /команда ID")
+            return
+        
+        identifier = args[1]
+        user = await find_user_by_identifier(session, chat_id, identifier)
+        if not user:
+            await message.reply(f"❌ Пользователь '{identifier}' не найден в базе.")
+            return
+        
+        target_id = user.user_id
+        reason_start = 2
+        if len(args) > 2 and (parse_duration(args[2])[0] is not None or parse_duration(args[2])[1] == "permanent"):
+            reason_start = 3
+        reason = " ".join(args[reason_start:]) if len(args) > reason_start else ""
+    
+    if target_id == bot.id:
+        await message.reply("❌ Я не могу наказать сам себя.")
+        return
+    
+    duration_seconds = None
+    if cmd in {"mute", "ban"}:
+        for arg in args[1:]:
+            dur, marker = parse_duration(arg)
+            if dur is not None or marker == "permanent":
+                duration_seconds = dur
+                break
+    
+    action_map = {
+        "warn": PunishmentType.WARN,
+        "mute": PunishmentType.MUTE,
+        "ban": PunishmentType.BAN,
+        "kick": PunishmentType.KICK,
+    }
+    
+    if cmd in {"unmute", "unban"}:
+        if cmd == "unmute":
+            result = await unmute_user(bot, session, chat_id, target_id, actor_id)
+        else:
+            result = await unban_user(bot, session, chat_id, target_id, actor_id)
+    else:
+        result = await punish_user(
+            bot, session, chat_id, target_id, actor_id,
+            message.from_user.username or str(actor_id),
+            message.from_user.full_name or "Модератор",
+            action_map[cmd], duration_seconds, reason or "не указана"
+        )
+    
+    await message.answer(result, parse_mode=ParseMode.HTML, reply_m
